@@ -7,7 +7,11 @@ Pemantau UPS APC dan pelindung PC saat listrik padam. Pengganti APC Universal Po
 - **Mesin:** Rust dan Tauri 2. Membaca UPS langsung lewat USB, berjalan di tray walau jendela ditutup.
 - **Tampilan:** React 19, TypeScript, Tailwind 4. Semua font ada di dalam aplikasi, jadi tetap tampil benar tanpa internet.
 
-## Menjalankan
+## Memasang
+
+Unduh installer dari halaman [Releases](../../releases/latest).
+
+## Menjalankan dari kode
 
 ```bash
 npm install
@@ -30,6 +34,10 @@ cd src-tauri && cargo test
 cargo test live_ups -- --ignored --nocapture   # hanya membaca UPS yang terpasang
 cargo test live_alarm -- --ignored --nocapture # mematikan bunyi alarm sebentar, lalu mengembalikannya
 ```
+
+## Membuat rilis
+
+Naikkan versi di `package.json`, `src-tauri/Cargo.toml`, dan `src-tauri/tauri.conf.json`, tulis `docs/releases/vX.Y.Z.md`, lalu push tag `vX.Y.Z`. GitHub Actions menjalankan tes, membuat installer, dan menerbitkannya.
 
 ## Susunan kode mesin (`src-tauri/src`)
 
