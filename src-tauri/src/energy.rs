@@ -1,220 +1,123 @@
 use chrono::Local;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+
+const KEEP_DAYS: usize = 400;
+/// Jeda lebih lama dari ini (PC tidur, USB putus) tidak dihitung sebagai pemakaian.
+const MAX_GAP_SECS: f64 = 10.0;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DailyEnergy {
-    pub date: String, // "YYYY-MM-DD"
+    pub date: String,
     pub kwh: f64,
     pub cost_idr: f64,
     pub peak_watts: f64,
     pub runtime_secs: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct EnergyAnalytics {
+/// Susunan file sama dengan aplikasi lama supaya riwayatnya bisa langsung dipakai.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Energy {
     pub lifetime_kwh: f64,
-    pub lifetime_cost_idr: f64,
-    pub today_kwh: f64,
-    pub today_cost_idr: f64,
-    pub today_peak_w: f64,
-    pub month_kwh: f64,
-    pub month_cost_idr: f64,
-    pub session_peak_w: f64,
-    pub session_min_v: f64,
-    pub session_max_v: f64,
-    pub history_days: Vec<DailyEnergy>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EnergyTracker {
-    pub lifetime_kwh: f64,
-    pub current_day: String,
+    /// Terbaru di depan.
     pub daily_records: Vec<DailyEnergy>,
-    #[serde(default)]
-    pub session_peak_w: f64,
-    #[serde(default)]
-    pub session_min_v: f64,
-    #[serde(default)]
-    pub session_max_v: f64,
+    #[serde(rename = "session_min_v")]
+    pub min_v: f64,
+    #[serde(rename = "session_max_v")]
+    pub max_v: f64,
     #[serde(skip)]
-    pub last_save_time: f64,
+    carry_secs: f64,
 }
 
-pub fn get_energy_path() -> PathBuf {
-    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
-        PathBuf::from(local_app_data)
-            .join("ApcPowerConsole")
-            .join("energy_tracker.json")
-    } else if let Ok(user_profile) = std::env::var("USERPROFILE") {
-        PathBuf::from(user_profile)
-            .join("AppData")
-            .join("Local")
-            .join("ApcPowerConsole")
-            .join("energy_tracker.json")
-    } else {
-        PathBuf::from("energy_tracker.json")
-    }
+#[derive(Debug, Clone, Serialize)]
+pub struct EnergyReport {
+    pub lifetime_kwh: f64,
+    pub min_v: Option<f64>,
+    pub max_v: Option<f64>,
+    pub days: Vec<DailyEnergy>,
 }
 
-impl Default for EnergyTracker {
-    fn default() -> Self {
-        Self::load()
+impl Energy {
+    pub fn add(&mut self, watts: f64, line_v: Option<f64>, rate: f64, secs: f64) {
+        self.add_on(&Local::now().format("%Y-%m-%d").to_string(), watts, line_v, rate, secs);
     }
-}
 
-impl EnergyTracker {
-    pub fn new() -> Self {
-        let today = Local::now().format("%Y-%m-%d").to_string();
-        Self {
-            lifetime_kwh: 0.0,
-            current_day: today,
-            daily_records: Vec::new(),
-            session_peak_w: 0.0,
-            session_min_v: 230.0,
-            session_max_v: 230.0,
-            last_save_time: 0.0,
+    fn add_on(&mut self, today: &str, watts: f64, line_v: Option<f64>, rate: f64, secs: f64) {
+        if let Some(v) = line_v.filter(|v| *v > 50.0) {
+            self.min_v = if self.min_v > 0.0 { self.min_v.min(v) } else { v };
+            self.max_v = self.max_v.max(v);
         }
-    }
-
-    pub fn load() -> Self {
-        let path = get_energy_path();
-        if path.exists() {
-            if let Ok(content) = std::fs::read_to_string(&path) {
-                if let Ok(mut tracker) = serde_json::from_str::<EnergyTracker>(&content) {
-                    if tracker.session_min_v <= 0.0 {
-                        tracker.session_min_v = 230.0;
-                    }
-                    if tracker.session_max_v <= 0.0 {
-                        tracker.session_max_v = 230.0;
-                    }
-                    return tracker;
-                }
-            }
-        }
-        Self::new()
-    }
-
-    pub fn save(&self) -> Result<(), String> {
-        let path = get_energy_path();
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-
-        let json = serde_json::to_string_pretty(self)
-            .map_err(|e| format!("Failed to serialize energy tracker: {}", e))?;
-
-        let tmp_path = path.with_extension("tmp");
-        std::fs::write(&tmp_path, json)
-            .map_err(|e| format!("Failed to write tmp energy file: {}", e))?;
-
-        std::fs::rename(&tmp_path, &path)
-            .map_err(|e| format!("Failed to replace energy file: {}", e))?;
-
-        Ok(())
-    }
-
-    /// Integrates load wattage over time interval delta_secs (typically 1.2s).
-    /// Auto-persists to disk if > 60 seconds have elapsed since last save.
-    pub fn integrate(&mut self, loadw: f64, linev: f64, rate_idr: f64, delta_secs: f64) {
-        if !loadw.is_finite() || loadw < 0.0 || delta_secs <= 0.0 {
+        if !watts.is_finite() || watts < 0.0 || !(secs > 0.0 && secs <= MAX_GAP_SECS) {
             return;
         }
+        let kwh = watts * secs / 3_600_000.0;
+        self.lifetime_kwh += kwh;
+        self.carry_secs += secs;
+        let whole = self.carry_secs.floor();
+        self.carry_secs -= whole;
 
-        let delta_kwh = (loadw * delta_secs) / 3_600_000.0;
-        let delta_cost = delta_kwh * rate_idr;
-
-        self.lifetime_kwh += delta_kwh;
-
-        // Session extreme tracking
-        if loadw > self.session_peak_w {
-            self.session_peak_w = loadw;
-        }
-        if linev > 50.0 {
-            if linev < self.session_min_v || self.session_min_v == 230.0 {
-                self.session_min_v = linev;
-            }
-            if linev > self.session_max_v || self.session_max_v == 230.0 {
-                self.session_max_v = linev;
-            }
-        }
-
-        let today = Local::now().format("%Y-%m-%d").to_string();
-
-        if let Some(record) = self.daily_records.iter_mut().find(|r| r.date == today) {
-            record.kwh += delta_kwh;
-            record.cost_idr += delta_cost;
-            record.runtime_secs += delta_secs.round() as u64;
-            if loadw > record.peak_watts {
-                record.peak_watts = loadw;
-            }
-        } else {
+        if self.daily_records.first().is_none_or(|d| d.date != today) {
             self.daily_records.insert(
                 0,
-                DailyEnergy {
-                    date: today.clone(),
-                    kwh: delta_kwh,
-                    cost_idr: delta_cost,
-                    peak_watts: loadw,
-                    runtime_secs: delta_secs.round() as u64,
-                },
+                DailyEnergy { date: today.into(), kwh: 0.0, cost_idr: 0.0, peak_watts: 0.0, runtime_secs: 0 },
             );
-            // Retain up to 90 days of history
-            if self.daily_records.len() > 90 {
-                self.daily_records.truncate(90);
-            }
+            self.daily_records.truncate(KEEP_DAYS);
         }
-
-        self.current_day = today;
-
-        // Save periodically (every 60 seconds)
-        let now_sec = chrono::Local::now().timestamp() as f64;
-        if (now_sec - self.last_save_time) > 60.0 {
-            self.last_save_time = now_sec;
-            let _ = self.save();
-        }
+        let day = &mut self.daily_records[0];
+        day.kwh += kwh;
+        day.cost_idr += kwh * rate;
+        day.peak_watts = day.peak_watts.max(watts);
+        day.runtime_secs += whole as u64;
     }
 
-    pub fn get_analytics(&self, rate_idr: f64) -> EnergyAnalytics {
-        let today = Local::now().format("%Y-%m-%d").to_string();
-        let current_month = Local::now().format("%Y-%m").to_string();
-
-        let today_record = self.daily_records.iter().find(|r| r.date == today);
-        let today_kwh = today_record.map(|r| r.kwh).unwrap_or(0.0);
-        let today_cost_idr = today_record.map(|r| r.cost_idr).unwrap_or(today_kwh * rate_idr);
-        let today_peak_w = today_record.map(|r| r.peak_watts).unwrap_or(0.0);
-
-        let mut month_kwh = 0.0;
-        let mut month_cost_idr = 0.0;
-
-        for r in &self.daily_records {
-            if r.date.starts_with(&current_month) {
-                month_kwh += r.kwh;
-                month_cost_idr += r.cost_idr;
-            }
-        }
-
-        let lifetime_cost_idr = self.lifetime_kwh * rate_idr;
-
-        EnergyAnalytics {
-            lifetime_kwh: (self.lifetime_kwh * 1000.0).round() / 1000.0,
-            lifetime_cost_idr: lifetime_cost_idr.round(),
-            today_kwh: (today_kwh * 1000.0).round() / 1000.0,
-            today_cost_idr: today_cost_idr.round(),
-            today_peak_w: (today_peak_w * 10.0).round() / 10.0,
-            month_kwh: (month_kwh * 100.0).round() / 100.0,
-            month_cost_idr: month_cost_idr.round(),
-            session_peak_w: (self.session_peak_w * 10.0).round() / 10.0,
-            session_min_v: (self.session_min_v * 10.0).round() / 10.0,
-            session_max_v: (self.session_max_v * 10.0).round() / 10.0,
-            history_days: self.daily_records.iter().take(14).cloned().collect(),
-        }
+    pub fn reset_range(&mut self) {
+        self.min_v = 0.0;
+        self.max_v = 0.0;
     }
 
-    pub fn reset_session_peaks(&mut self, current_linev: f64) {
-        self.session_peak_w = 0.0;
-        self.session_min_v = if current_linev > 50.0 { current_linev } else { 230.0 };
-        self.session_max_v = if current_linev > 50.0 { current_linev } else { 230.0 };
-        let _ = self.save();
+    pub fn report(&self) -> EnergyReport {
+        EnergyReport {
+            lifetime_kwh: self.lifetime_kwh,
+            min_v: Some(self.min_v).filter(|v| *v > 0.0),
+            max_v: Some(self.max_v).filter(|v| *v > 0.0),
+            days: self.daily_records.clone(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_hour_at_100_watts_is_a_tenth_of_a_kwh() {
+        let mut e = Energy::default();
+        for _ in 0..1500 {
+            e.add_on("2026-12-31", 100.0, Some(214.0), 1444.7, 2.4);
+        }
+        let d = &e.daily_records[0];
+        assert!((d.kwh - 0.1).abs() < 1e-9);
+        assert!((d.cost_idr - 144.47).abs() < 1e-6);
+        assert!((3599..=3600).contains(&d.runtime_secs), "{}", d.runtime_secs);
+    }
+
+    #[test]
+    fn sleep_gaps_are_not_billed_and_days_split() {
+        let mut e = Energy::default();
+        e.add_on("2026-12-30", 100.0, None, 1.0, 2.0);
+        e.add_on("2026-12-31", 100.0, None, 1.0, 30_000.0);
+        assert_eq!(e.daily_records.len(), 1);
+        e.add_on("2026-12-31", 100.0, None, 1.0, 2.0);
+        assert_eq!(e.daily_records[0].date, "2026-12-31");
+        assert_eq!(e.daily_records.len(), 2);
+    }
+
+    #[test]
+    fn voltage_range_ignores_outages() {
+        let mut e = Energy::default();
+        for v in [214.0, 0.0, 190.0, 229.0] {
+            e.add_on("2026-12-31", 1.0, Some(v), 1.0, 1.0);
+        }
+        assert_eq!((e.min_v, e.max_v), (190.0, 229.0));
     }
 }

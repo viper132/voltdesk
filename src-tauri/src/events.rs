@@ -1,181 +1,124 @@
 use chrono::Local;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+
+const KEEP: usize = 1000;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PowerEvent {
     pub id: u64,
     pub timestamp: f64,
     pub time_str: String,
-    pub severity: String,   // "INFO", "WARNING", "CRITICAL"
-    pub event_type: String, // "GRID_LOSS", "GRID_RESTORE", "AVR_BOOST", "AVR_TRIM", "SELF_TEST", "COUNTDOWN", "PROTECTION", "SYSTEM"
+    /// INFO, WARNING, atau CRITICAL
+    pub severity: String,
+    pub event_type: String,
     pub message: String,
     pub details: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EventManager {
+pub struct EventLog {
+    /// Terbaru di depan.
     pub events: Vec<PowerEvent>,
     pub next_id: u64,
 }
 
-impl Default for EventManager {
+impl Default for EventLog {
     fn default() -> Self {
-        Self::load()
+        Self { events: Vec::new(), next_id: 1 }
     }
 }
 
-pub fn get_events_path() -> PathBuf {
-    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
-        PathBuf::from(local_app_data)
-            .join("ApcPowerConsole")
-            .join("event_history.json")
-    } else if let Ok(user_profile) = std::env::var("USERPROFILE") {
-        PathBuf::from(user_profile)
-            .join("AppData")
-            .join("Local")
-            .join("ApcPowerConsole")
-            .join("event_history.json")
-    } else {
-        PathBuf::from("event_history.json")
-    }
-}
-
-impl EventManager {
-    pub fn new() -> Self {
-        Self {
-            events: Vec::new(),
-            next_id: 1,
-        }
-    }
-
-    /// Load event history from disk (%LOCALAPPDATA%\ApcPowerConsole\event_history.json)
-    pub fn load() -> Self {
-        let path = get_events_path();
-        if path.exists() {
-            if let Ok(content) = std::fs::read_to_string(&path) {
-                if let Ok(mgr) = serde_json::from_str::<EventManager>(&content) {
-                    return mgr;
-                }
-            }
-        }
-        Self::new()
-    }
-
-    /// Save event history to disk with atomic write pattern (.tmp -> rename)
-    pub fn save(&self) -> Result<(), String> {
-        let path = get_events_path();
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-
-        let json = serde_json::to_string_pretty(self)
-            .map_err(|e| format!("Failed to serialize events: {}", e))?;
-
-        let tmp_path = path.with_extension("tmp");
-        std::fs::write(&tmp_path, json)
-            .map_err(|e| format!("Failed to write tmp events file: {}", e))?;
-
-        std::fs::rename(&tmp_path, &path)
-            .map_err(|e| format!("Failed to replace events file: {}", e))?;
-
-        Ok(())
-    }
-
-    /// Add a new power event and automatically persist to disk.
-    /// Retains maximum 500 events (FIFO circular buffer).
-    pub fn record(
-        &mut self,
-        severity: &str,
-        event_type: &str,
-        message: &str,
-        details: Option<&str>,
-    ) -> PowerEvent {
+impl EventLog {
+    pub fn record(&mut self, severity: &str, event_type: &str, message: String) {
         let now = Local::now();
-        let time_str = now.format("%Y-%m-%d %H:%M:%S").to_string();
-        let timestamp = now.timestamp() as f64;
-
-        let ev = PowerEvent {
-            id: self.next_id,
-            timestamp,
-            time_str,
-            severity: severity.to_uppercase(),
-            event_type: event_type.to_uppercase(),
-            message: message.to_string(),
-            details: details.map(|s| s.to_string()),
-        };
-
+        self.events.insert(
+            0,
+            PowerEvent {
+                id: self.next_id,
+                timestamp: now.timestamp() as f64,
+                time_str: now.format("%Y-%m-%d %H:%M:%S").to_string(),
+                severity: severity.into(),
+                event_type: event_type.into(),
+                message,
+                details: None,
+            },
+        );
         self.next_id += 1;
-        self.events.insert(0, ev.clone()); // newest first
-
-        if self.events.len() > 500 {
-            self.events.truncate(500);
-        }
-
-        let _ = self.save();
-        ev
+        self.events.truncate(KEEP);
     }
 
-    /// Query events with optional filter and search keyword
-    pub fn query(
-        &self,
-        limit: Option<usize>,
-        severity_filter: Option<String>,
-        search_query: Option<String>,
-    ) -> Vec<PowerEvent> {
-        let sev_clean = severity_filter.map(|s| s.trim().to_uppercase());
-        let q_clean = search_query.map(|s| s.trim().to_lowercase());
-
-        self.events
-            .iter()
-            .filter(|ev| {
-                if let Some(ref sev) = sev_clean {
-                    if sev != "ALL" && !sev.is_empty() && ev.severity != *sev {
-                        return false;
+    /// Merapikan catatan aplikasi lama: teks campuran diganti, baris "mulai tes" yang dobel dibuang.
+    pub fn into_current(mut self) -> Self {
+        self.events.retain_mut(|e| {
+            let old = std::mem::take(&mut e.message);
+            let (kind, text) = match e.event_type.as_str() {
+                "SELF_TEST_START" | "CRON_SELFTEST" => return false,
+                "GRID_RESTORE" if old.contains("protection cancelled") => return false,
+                "BLACKOUT" => ("BLACKOUT", "PC memakai baterai UPS.".to_string()),
+                "GRID_RESTORE" => ("GRID_RESTORE", "Kembali memakai listrik PLN.".to_string()),
+                "SELF_TEST_RESULT" | "CRON_SELFTEST_RESULT" => {
+                    let secs = e
+                        .details
+                        .as_deref()
+                        .and_then(|d| d.strip_prefix("Duration: "))
+                        .map(|s| format!(" dalam {}", s.replace('.', ",").replace('s', " detik")))
+                        .unwrap_or_default();
+                    let auto = if e.event_type.starts_with("CRON") { "Tes otomatis" } else { "Tes manual" };
+                    if e.severity == "INFO" {
+                        ("TEST_PASSED", format!("{auto} selesai{secs}."))
+                    } else {
+                        ("TEST_FAILED", format!("{auto} gagal{secs}."))
                     }
                 }
-                if let Some(ref q) = q_clean {
-                    if !q.is_empty() {
-                        let matches_msg = ev.message.to_lowercase().contains(q);
-                        let matches_type = ev.event_type.to_lowercase().contains(q);
-                        let matches_time = ev.time_str.to_lowercase().contains(q);
-                        let matches_det = ev
-                            .details
-                            .as_ref()
-                            .map(|d| d.to_lowercase().contains(q))
-                            .unwrap_or(false);
-                        return matches_msg || matches_type || matches_time || matches_det;
-                    }
-                }
-                true
-            })
-            .take(limit.unwrap_or(500))
-            .cloned()
-            .collect()
+                "ABORT" => ("ABORT", "Dibatalkan pengguna.".to_string()),
+                _ => (e.event_type.as_str(), old),
+            };
+            e.event_type = kind.to_string();
+            e.message = text;
+            e.details = None;
+            true
+        });
+        self
     }
 
-    /// Clear all events and persist empty list to disk
-    pub fn clear(&mut self) -> Result<(), String> {
-        self.events.clear();
-        self.save()
+    pub fn last_test_time(&self) -> Option<u64> {
+        self.events.iter().find(|e| e.event_type.starts_with("TEST_")).map(|e| e.timestamp as u64)
     }
 
-    /// Generate RFC 4180 compliant CSV export
-    pub fn export_csv(&self) -> String {
-        let mut csv = String::from("\"ID\",\"Timestamp\",\"Severity\",\"Event Type\",\"Description\",\"Technical Details\"\r\n");
-        for ev in &self.events {
-            let desc_escaped = ev.message.replace('\"', "\"\"");
-            let details_escaped = ev
-                .details
-                .as_deref()
-                .unwrap_or("")
-                .replace('\"', "\"\"");
-
-            csv.push_str(&format!(
-                "\"{}\",\"{}\",\"{}\",\"{}\",\"{}\",\"{}\"\r\n",
-                ev.id, ev.time_str, ev.severity, ev.event_type, desc_escaped, details_escaped
-            ));
+    pub fn csv(&self) -> String {
+        let cell = |s: &str| {
+            // Excel menjalankan sel yang diawali tanda ini sebagai rumus.
+            let guard = if s.starts_with(['=', '+', '-', '@']) { "'" } else { "" };
+            format!("\"{guard}{}\"", s.replace('"', "\"\""))
+        };
+        let mut out = String::from("\u{feff}\"Waktu\",\"Tingkat\",\"Jenis\",\"Keterangan\"\r\n");
+        for e in &self.events {
+            let row = [&e.time_str, &e.severity, &e.event_type, &e.message].map(|s| cell(s)).join(",");
+            out.push_str(&row);
+            out.push_str("\r\n");
         }
-        csv
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn newest_first_and_capped() {
+        let mut log = EventLog::default();
+        for i in 0..KEEP + 5 {
+            log.record("INFO", "X", i.to_string());
+        }
+        assert_eq!(log.events.len(), KEEP);
+        assert_eq!(log.events[0].message, (KEEP + 4).to_string());
+    }
+
+    #[test]
+    fn csv_is_escaped() {
+        let mut log = EventLog::default();
+        log.record("INFO", "X", "=1+1 \"a\"".into());
+        assert!(log.csv().contains("\"'=1+1 \"\"a\"\"\""));
     }
 }

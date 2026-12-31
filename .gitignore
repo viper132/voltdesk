@@ -1,34 +1,6 @@
-# Python
-__pycache__/
-*.py[cod]
-*$py.class
-.venv/
-env/
-venv/
-
-# Windows
-Thumbs.db
-ehthumbs.db
-Desktop.ini
-$RECYCLE.BIN/
-
-# IDE / Editor
-.vscode/
-.idea/
-*.swp
-*.swo
-
-# Edge User Data
-ApcReactorApp/
-
-# Distribution Archives
-*.zip
-*.exe
-
-# Frontend build distribution
+node_modules/
 dist/
-
-# Tauri build artifacts
-
+release/
 src-tauri/target/
-
+src-tauri/gen/
+*.log
