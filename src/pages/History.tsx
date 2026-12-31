@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react'
 import { api } from '../lib/api'
 import { clock, longDay } from '../lib/format'
+import { tr } from '../lib/lang'
 import { dayKey } from '../lib/stats'
 import { eventTitle, toneFill, type Tone } from '../lib/status'
 import type { AppData } from '../lib/store'
@@ -22,7 +23,7 @@ export function History({ data }: { data: AppData }) {
     for (const e of data.events) {
       if (filter !== 'all' && e.severity !== filter) continue
       const date = new Date(e.timestamp * 1000)
-      if (q && !`${eventTitle[e.event_type] ?? e.event_type} ${e.message} ${longDay(date)}`.toLowerCase().includes(q)) continue
+      if (q && !`${eventTitle(e.event_type)} ${e.message} ${longDay(date)}`.toLowerCase().includes(q)) continue
       const key = dayKey(date)
       out.set(key, [...(out.get(key) ?? []), e])
     }
@@ -34,44 +35,49 @@ export function History({ data }: { data: AppData }) {
   return (
     <div className="space-y-5">
       <header className="flex items-center justify-between gap-4">
-        <h1 className="text-2xl font-semibold tracking-[-0.02em]">Riwayat</h1>
+        <h1 className="text-2xl font-semibold tracking-[-0.02em]">{tr('History', 'Riwayat')}</h1>
         <div className="flex gap-2">
           <Button
             disabled={!data.events.length}
-            onClick={() => api.exportEvents().then((path) => setNote({ tone: 'ok', text: `Tersimpan di ${path}` }), fail)}
+            onClick={() => api.exportEvents().then((path) => setNote({ tone: 'ok', text: tr(`Saved to ${path}`, `Tersimpan di ${path}`) }), fail)}
           >
-            Simpan ke CSV
+            {tr('Save as CSV', 'Simpan ke CSV')}
           </Button>
           <Button disabled={!data.events.length} onClick={() => setAsking(true)}>
-            Hapus semua
+            {tr('Delete all', 'Hapus semua')}
           </Button>
         </div>
       </header>
 
       {note && (
-        <Notice tone={note.tone} action={<Button onClick={() => setNote(null)}>Tutup</Button>}>
+        <Notice tone={note.tone} action={<Button onClick={() => setNote(null)}>{tr('Close', 'Tutup')}</Button>}>
           <span className="break-all select-text">{note.text}</span>
         </Notice>
       )}
 
       <div className="flex items-center justify-between gap-4">
         <Segmented
-          label="Tingkat"
+          label={tr('Level', 'Tingkat')}
           value={filter}
           options={[
-            ['all', 'Semua'],
+            ['all', tr('All', 'Semua')],
             ['INFO', 'Info'],
-            ['WARNING', 'Peringatan'],
-            ['CRITICAL', 'Penting'],
+            ['WARNING', tr('Warning', 'Peringatan')],
+            ['CRITICAL', tr('Critical', 'Penting')],
           ]}
           onChange={setFilter}
         />
-        <input type="search" aria-label="Cari riwayat" placeholder="Cari" value={query} onChange={(e) => setQuery(e.target.value)} className={`${field} w-64`} />
+        <input type="search" aria-label={tr('Search history', 'Cari riwayat')} placeholder={tr('Search', 'Cari')} value={query} onChange={(e) => setQuery(e.target.value)} className={`${field} w-64`} />
       </div>
 
       {groups.length === 0 ? (
         <p className="rounded-lg border border-rule bg-panel p-5 text-soft">
-          {data.events.length ? 'Tidak ada catatan yang cocok.' : 'Belum ada kejadian. Listrik padam, tes baterai, dan gangguan UPS akan tercatat di sini.'}
+          {data.events.length
+            ? tr('No matching entries.', 'Tidak ada catatan yang cocok.')
+            : tr(
+                'Nothing has happened yet. Outages, battery tests, and UPS problems will be recorded here.',
+                'Belum ada kejadian. Listrik padam, tes baterai, dan gangguan UPS akan tercatat di sini.',
+              )}
         </p>
       ) : (
         groups.map(([key, items]) => (
@@ -82,7 +88,7 @@ export function History({ data }: { data: AppData }) {
                 <li key={e.id} className="grid grid-cols-[72px_10px_220px_1fr] items-baseline gap-3 px-5 py-3">
                   <time className="text-soft">{clock(e.timestamp * 1000, true)}</time>
                   <span className={`size-2 rounded-full ${toneFill[tone[e.severity] ?? 'idle']}`} />
-                  <span className="font-medium">{eventTitle[e.event_type] ?? e.event_type}</span>
+                  <span className="font-medium">{eventTitle(e.event_type)}</span>
                   <span className="text-soft select-text">{e.message}</span>
                 </li>
               ))}
@@ -93,13 +99,16 @@ export function History({ data }: { data: AppData }) {
 
       <Confirm
         open={asking}
-        title="Hapus semua riwayat?"
-        confirm="Hapus"
+        title={tr('Delete all history?', 'Hapus semua riwayat?')}
+        confirm={tr('Delete', 'Hapus')}
         danger
         onClose={() => setAsking(false)}
         onConfirm={() => api.clearEvents().then(data.reloadEvents, fail)}
       >
-        {data.events.length} catatan akan dihapus dan tidak bisa dikembalikan. Data energi tidak ikut terhapus.
+        {tr(
+          `Entries to delete: ${data.events.length}. This cannot be undone. Energy data is kept.`,
+          `${data.events.length} catatan akan dihapus dan tidak bisa dikembalikan. Data energi tidak ikut terhapus.`,
+        )}
       </Confirm>
     </div>
   )

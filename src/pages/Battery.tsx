@@ -1,8 +1,9 @@
 import { useState } from 'react'
 import { api } from '../lib/api'
-import { age, dec1, int, longDay, monthsSince, parseDay } from '../lib/format'
+import { age, dec1, int, longDay, minutes, monthsSince, parseDay, seconds } from '../lib/format'
+import { tr } from '../lib/lang'
 import { lastTest } from '../lib/stats'
-import { causeText, eventTitle } from '../lib/status'
+import { causeText, eventTitle, unreadable } from '../lib/status'
 import type { AppData } from '../lib/store'
 import { Button, Confirm, Notice, Panel, Rows } from '../ui'
 
@@ -20,18 +21,24 @@ export function Battery({ data }: { data: AppData }) {
   const testing = live.test_secs != null
   const nextTest = policy.selftest_interval_days
     ? longDay(new Date((policy.last_selftest_timestamp + policy.selftest_interval_days * 86_400) * 1000))
-    : 'mati'
-  const day = (s: string | null | undefined) => (s ? longDay(parseDay(s)) : 'tidak diketahui')
-  const volts = (v: number | null | undefined) => (v == null ? 'tidak terbaca' : `${int(v)} V`)
+    : tr('off', 'mati')
+  const unknown = tr('unknown', 'tidak diketahui')
+  const never = tr('never', 'belum pernah')
+  const sensitivity = { low: tr('low', 'rendah'), medium: tr('medium', 'sedang'), high: tr('high', 'tinggi') }
+  const day = (s: string | null | undefined) => (s ? longDay(parseDay(s)) : unknown)
+  const volts = (v: number | null | undefined) => (v == null ? unreadable() : `${int(v)} V`)
 
   return (
     <div className="space-y-5">
-      <h1 className="text-2xl font-semibold tracking-[-0.02em]">Baterai</h1>
+      <h1 className="text-2xl font-semibold tracking-[-0.02em]">{tr('Battery', 'Baterai')}</h1>
 
-      {r?.need_replace && <Notice tone="bad">UPS melaporkan baterainya lemah dan perlu diganti.</Notice>}
+      {r?.need_replace && <Notice tone="bad">{tr('The UPS reports that its battery is weak and needs replacing.', 'UPS melaporkan baterainya lemah dan perlu diganti.')}</Notice>}
       {!r?.need_replace && months != null && months >= 34 && (
         <Notice tone="warn">
-          Umur baterai sudah {age(months)}. Baterai UPS umumnya perlu diganti setelah 3 sampai 5 tahun, jadi perhatikan hasil tesnya.
+          {tr(
+            `The battery is ${age(months)} old. UPS batteries usually need replacing after 3 to 5 years, so keep an eye on the test results.`,
+            `Umur baterai sudah ${age(months)}. Baterai UPS umumnya perlu diganti setelah 3 sampai 5 tahun, jadi perhatikan hasil tesnya.`,
+          )}
         </Notice>
       )}
 
@@ -42,7 +49,12 @@ export function Battery({ data }: { data: AppData }) {
             <span className="ml-1 text-xl text-soft">%</span>
           </p>
           <p className="text-right text-[15px]">
-            {r?.runtime_min == null ? 'Sisa waktu tidak terbaca' : `Cukup untuk ${int(r.runtime_min)} menit dengan beban sekarang`}
+            {r?.runtime_min == null
+              ? tr('Remaining time not available', 'Sisa waktu tidak terbaca')
+              : tr(
+                  `Lasts ${minutes(Math.round(r.runtime_min))} at the current load`,
+                  `Cukup untuk ${minutes(Math.round(r.runtime_min))} dengan beban sekarang`,
+                )}
           </p>
         </div>
         <div className="relative mt-5 h-4 rounded bg-sunken">
@@ -50,15 +62,17 @@ export function Battery({ data }: { data: AppData }) {
           <span className="absolute -inset-y-1.5 w-0.5 bg-ink" style={{ left: `${policy.min_battery_pct}%` }} />
         </div>
         <p className="mt-3 text-[13px] text-soft" style={{ paddingLeft: `${policy.min_battery_pct}%` }}>
-          {policy.enabled ? `Proteksi bertindak di ${policy.min_battery_pct}%` : `Batas ${policy.min_battery_pct}%, proteksi sedang mati`}
+          {policy.enabled
+            ? tr(`Protection acts at ${policy.min_battery_pct}%`, `Proteksi bertindak di ${policy.min_battery_pct}%`)
+            : tr(`Limit ${policy.min_battery_pct}%, protection is off`, `Batas ${policy.min_battery_pct}%, proteksi sedang mati`)}
         </p>
       </Panel>
 
       <Panel
-        title="Tes baterai"
+        title={tr('Battery test', 'Tes baterai')}
         aside={
           <Button variant="primary" disabled={testing || live.mode !== 'online'} onClick={() => setAsking(true)}>
-            {testing ? `Berjalan ${int(live.test_secs)} detik` : 'Tes sekarang'}
+            {testing ? tr(`Running for ${seconds(Math.round(live.test_secs ?? 0))}`, `Berjalan ${seconds(Math.round(live.test_secs ?? 0))}`) : tr('Test now', 'Tes sekarang')}
           </Button>
         }
       >
@@ -69,35 +83,40 @@ export function Battery({ data }: { data: AppData }) {
         )}
         <Rows
           items={[
-            ['Hasil terakhir', test ? (eventTitle[test.event_type] ?? test.event_type) : 'belum pernah'],
-            ['Tanggal tes terakhir', test ? longDay(new Date(test.timestamp * 1000)) : 'belum pernah'],
-            ['Tes otomatis berikutnya', nextTest],
+            [tr('Last result', 'Hasil terakhir'), test ? eventTitle(test.event_type) : never],
+            [tr('Last test', 'Tanggal tes terakhir'), test ? longDay(new Date(test.timestamp * 1000)) : never],
+            [tr('Next automatic test', 'Tes otomatis berikutnya'), nextTest],
           ]}
         />
       </Panel>
 
       <div className="grid grid-cols-2 items-start gap-5">
-        <Panel title="Kondisi baterai">
+        <Panel title={tr('Battery condition', 'Kondisi baterai')}>
           <Rows
             items={[
-              ['Umur', months == null ? 'tidak diketahui' : age(months)],
-              ['Dipasang', day(installed)],
-              ['Tegangan sekarang', r?.battery_v == null ? 'tidak terbaca' : `${dec1(r.battery_v)} V`],
-              ['Tegangan standar', volts(d?.battery_nominal_v)],
-              ['Laporan UPS', r == null ? 'tidak terbaca' : r.need_replace ? 'perlu diganti' : 'baik'],
+              [tr('Age', 'Umur'), months == null ? unknown : age(months)],
+              [tr('Installed', 'Dipasang'), day(installed)],
+              [tr('Voltage now', 'Tegangan sekarang'), r?.battery_v == null ? unreadable() : `${dec1(r.battery_v)} V`],
+              [tr('Nominal voltage', 'Tegangan standar'), volts(d?.battery_nominal_v)],
+              [tr('UPS report', 'Laporan UPS'), r == null ? unreadable() : r.need_replace ? tr('needs replacing', 'perlu diganti') : tr('good', 'baik')],
             ]}
           />
         </Panel>
-        <Panel title="Perangkat">
+        <Panel title={tr('Device', 'Perangkat')}>
           <Rows
             items={[
-              ['Model', d?.model ?? 'tidak terbaca'],
-              ['Nomor seri', d?.serial || 'tidak terbaca'],
-              ['Firmware', d?.firmware || 'tidak terbaca'],
-              ['Dibuat', day(d?.made_on)],
-              ['Pindah ke baterai', d?.transfer_low && d.transfer_high ? `di bawah ${int(d.transfer_low)} V atau di atas ${int(d.transfer_high)} V` : 'tidak terbaca'],
-              ['Terakhir pakai baterai', causeText(r?.last_cause)],
-              ['Kepekaan', d?.sensitivity ?? 'tidak terbaca'],
+              ['Model', d?.model ?? unreadable()],
+              [tr('Serial number', 'Nomor seri'), d?.serial || unreadable()],
+              ['Firmware', d?.firmware || unreadable()],
+              [tr('Made on', 'Dibuat'), day(d?.made_on)],
+              [
+                tr('Switches to battery', 'Pindah ke baterai'),
+                d?.transfer_low && d.transfer_high
+                  ? tr(`below ${int(d.transfer_low)} V or above ${int(d.transfer_high)} V`, `di bawah ${int(d.transfer_low)} V atau di atas ${int(d.transfer_high)} V`)
+                  : unreadable(),
+              ],
+              [tr('Last switch to battery', 'Terakhir pakai baterai'), causeText(r?.last_cause)],
+              [tr('Sensitivity', 'Kepekaan'), d?.sensitivity ? sensitivity[d.sensitivity] : unreadable()],
             ]}
           />
         </Panel>
@@ -105,16 +124,18 @@ export function Battery({ data }: { data: AppData }) {
 
       <Confirm
         open={asking}
-        title="Tes baterai sekarang?"
-        confirm="Mulai tes"
+        title={tr('Test the battery now?', 'Tes baterai sekarang?')}
+        confirm={tr('Start test', 'Mulai tes')}
         onClose={() => setAsking(false)}
         onConfirm={() => {
           setError(null)
           api.startTest().catch((e) => setError(String(e)))
         }}
       >
-        UPS memindahkan PC ke baterai sekitar 15 detik, lalu kembali ke PLN. Kalau baterainya sudah lemah, PC bisa mati mendadak. Simpan
-        pekerjaan dulu.
+        {tr(
+          'The UPS runs the PC on battery for about 15 seconds, then returns to grid power. If the battery is weak, the PC may lose power suddenly. Save your work first.',
+          'UPS memindahkan PC ke baterai sekitar 15 detik, lalu kembali ke PLN. Kalau baterainya sudah lemah, PC bisa mati mendadak. Simpan pekerjaan dulu.',
+        )}
       </Confirm>
     </div>
   )

@@ -1,3 +1,5 @@
+use crate::lang::Lang;
+use crate::msg::Msg;
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 
@@ -13,6 +15,9 @@ pub struct PowerEvent {
     pub event_type: String,
     pub message: String,
     pub details: Option<String>,
+    /// Kosong hanya untuk catatan lama yang tidak dikenali; `message` dipakai apa adanya.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub msg: Option<Msg>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -29,7 +34,7 @@ impl Default for EventLog {
 }
 
 impl EventLog {
-    pub fn record(&mut self, severity: &str, event_type: &str, message: String) {
+    pub fn record(&mut self, msg: Msg) {
         let now = Local::now();
         self.events.insert(
             0,
@@ -37,10 +42,11 @@ impl EventLog {
                 id: self.next_id,
                 timestamp: now.timestamp() as f64,
                 time_str: now.format("%Y-%m-%d %H:%M:%S").to_string(),
-                severity: severity.into(),
-                event_type: event_type.into(),
-                message,
+                severity: msg.severity().into(),
+                event_type: msg.kind().into(),
+                message: msg.text(Lang::En),
                 details: None,
+                msg: Some(msg),
             },
         );
         self.next_id += 1;
@@ -81,18 +87,39 @@ impl EventLog {
         self
     }
 
+    pub fn upgrade(mut self) -> Self {
+        for e in self.events.iter_mut().filter(|e| e.msg.is_none()) {
+            e.msg = Msg::from_v1_1(&e.event_type, &e.message);
+        }
+        self
+    }
+
+    pub fn localized(&self, lang: Lang) -> Vec<PowerEvent> {
+        let mut events = self.events.clone();
+        for e in &mut events {
+            if let Some(m) = &e.msg {
+                e.message = m.text(lang);
+            }
+        }
+        events
+    }
+
     pub fn last_test_time(&self) -> Option<u64> {
         self.events.iter().find(|e| e.event_type.starts_with("TEST_")).map(|e| e.timestamp as u64)
     }
 
-    pub fn csv(&self) -> String {
+    pub fn csv(&self, lang: Lang) -> String {
         let cell = |s: &str| {
             // Excel menjalankan sel yang diawali tanda ini sebagai rumus.
             let guard = if s.starts_with(['=', '+', '-', '@']) { "'" } else { "" };
             format!("\"{guard}{}\"", s.replace('"', "\"\""))
         };
-        let mut out = String::from("\u{feff}\"Waktu\",\"Tingkat\",\"Jenis\",\"Keterangan\"\r\n");
-        for e in &self.events {
+        let head = match lang {
+            Lang::En => ["Time", "Level", "Type", "Description"],
+            Lang::Id => ["Waktu", "Tingkat", "Jenis", "Keterangan"],
+        };
+        let mut out = format!("\u{feff}{}\r\n", head.map(cell).join(","));
+        for e in &self.localized(lang) {
             let row = [&e.time_str, &e.severity, &e.event_type, &e.message].map(|s| cell(s)).join(",");
             out.push_str(&row);
             out.push_str("\r\n");
@@ -109,16 +136,18 @@ mod tests {
     fn newest_first_and_capped() {
         let mut log = EventLog::default();
         for i in 0..KEEP + 5 {
-            log.record("INFO", "X", i.to_string());
+            log.record(Msg::ScriptTimeout { secs: i as u64 });
         }
         assert_eq!(log.events.len(), KEEP);
-        assert_eq!(log.events[0].message, (KEEP + 4).to_string());
+        assert_eq!(log.events[0].msg, Some(Msg::ScriptTimeout { secs: KEEP as u64 + 4 }));
     }
 
     #[test]
     fn csv_is_escaped() {
         let mut log = EventLog::default();
-        log.record("INFO", "X", "=1+1 \"a\"".into());
-        assert!(log.csv().contains("\"'=1+1 \"\"a\"\"\""));
+        log.record(Msg::LinkBack);
+        log.events[0].msg = None;
+        log.events[0].message = "=1+1 \"a\"".into();
+        assert!(log.csv(Lang::En).contains("\"'=1+1 \"\"a\"\"\""));
     }
 }

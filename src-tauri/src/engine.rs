@@ -5,8 +5,11 @@ use crate::actions::{self, Outcome};
 use crate::energy::Energy;
 use crate::events::EventLog;
 use crate::guard::{Action, Effect, Guard, Policy, Trigger};
+use crate::lang::Lang;
+use crate::msg::{Msg, Refusal, TestResult};
 use crate::store::Store;
-use crate::ups::{cause_text, DemoState, DeviceInfo, Reading, TestCode, UpsSource};
+use crate::tr;
+use crate::ups::{DemoState, DeviceInfo, Reading, TestCode, UpsSource};
 use parking_lot::Mutex;
 use serde::Serialize;
 use std::collections::VecDeque;
@@ -127,17 +130,23 @@ impl Shared {
         let _ = self.out.lock().send(msg);
     }
 
-    pub fn toast(&self, title: &str, body: impl Into<String>) {
-        self.send(Out::Toast { title: title.into(), body: body.into() });
+    pub fn lang(&self) -> Lang {
+        self.policy.lock().language
     }
 
-    pub fn log(&self, severity: &str, kind: &str, message: impl Into<String>) {
+    /// Mencatat ke riwayat dan memunculkan notifikasi kalau perlu. Jangan dipanggil
+    /// sambil memegang kunci `policy`, karena bahasanya dibaca dari sana.
+    pub fn log(&self, msg: Msg) {
+        let toast = msg.toast(self.lang());
         {
             let mut events = self.events.lock();
-            events.record(severity, kind, message.into());
+            events.record(msg);
             let _ = self.store.save_events(&events);
         }
         self.send(Out::EventsChanged);
+        if let Some((title, body)) = toast {
+            self.send(Out::Toast { title, body });
+        }
     }
 
     pub fn save_all(&self) {
@@ -149,7 +158,7 @@ impl Shared {
 struct TestRun {
     since: f64,
     saw_battery: bool,
-    label: &'static str,
+    auto: bool,
 }
 
 pub struct Engine {
@@ -164,21 +173,6 @@ pub struct Engine {
     last_sample: f64,
     last_save: f64,
     warned: (bool, bool),
-}
-
-pub fn action_name(a: Action) -> &'static str {
-    match a {
-        Action::Hibernate => "hibernate",
-        Action::Shutdown => "shutdown",
-    }
-}
-
-fn duration(secs: u64) -> String {
-    match secs {
-        0..=59 => format!("{secs} detik"),
-        60..=3599 => format!("{} menit {} detik", secs / 60, secs % 60),
-        _ => format!("{} jam {} menit", secs / 3600, secs % 3600 / 60),
-    }
 }
 
 impl Engine {
@@ -212,25 +206,28 @@ impl Engine {
     fn handle(&mut self, now: f64, cmd: Cmd) {
         match cmd {
             Cmd::StartTest(reply) => {
-                let _ = reply.send(self.start_test(now, "Tes manual"));
+                let result = self.start_test(now, false).map_err(|e| e.text(self.shared.lang()));
+                let _ = reply.send(result);
             }
             Cmd::Cancel(reply) => {
-                let action = action_name(self.shared.policy.lock().action);
+                let action = self.shared.policy.lock().action;
                 let mut done = self.guard.cancel().is_some();
                 if self.shared.executing.load(Ordering::SeqCst) {
                     self.shared.cancel_action.store(true, Ordering::SeqCst);
                     done = true;
                 }
                 if done {
-                    self.shared.log("INFO", "ABORT", format!("Rencana {action} dibatalkan pengguna."));
+                    self.shared.log(Msg::Cancelled { action, by_user: true });
                 }
                 let _ = reply.send(done);
             }
             Cmd::SetAlarm(on, reply) => {
-                let result = self.src.set_alarm(on).map_err(|e| format!("Bunyi alarm gagal diubah: {e}."));
+                let lang = self.shared.lang();
+                let result = self.src.set_alarm(on).map_err(|_| {
+                    tr!(lang, "The UPS did not accept the alarm setting.", "UPS tidak menerima setelan bunyi alarm.")
+                });
                 if result.is_ok() {
-                    let state = if on { "dinyalakan" } else { "dimatikan" };
-                    self.shared.log("INFO", "ALARM", format!("Bunyi alarm UPS {state}."));
+                    self.shared.log(Msg::Alarm { on });
                 }
                 let _ = reply.send(result);
             }
@@ -238,19 +235,19 @@ impl Engine {
         }
     }
 
-    fn start_test(&mut self, now: f64, label: &'static str) -> Result<(), String> {
+    fn start_test(&mut self, now: f64, auto: bool) -> Result<(), Refusal> {
         if self.test.is_some() {
-            return Err("Tes masih berjalan.".into());
+            return Err(Refusal::Running);
         }
-        let r = self.last.as_ref().filter(|_| self.fails == 0).ok_or("UPS tidak terbaca.")?;
+        let r = self.last.as_ref().filter(|_| self.fails == 0).ok_or(Refusal::NoUps)?;
         if !r.ac_present || self.guard.outage_since.is_some() {
-            return Err("Tes hanya bisa dijalankan saat listrik PLN menyala.".into());
+            return Err(Refusal::NoGrid);
         }
         if r.battery_pct.is_none_or(|b| b < 20.0) {
-            return Err("Baterai harus terisi minimal 20% untuk dites.".into());
+            return Err(Refusal::LowBattery);
         }
-        self.src.start_test().map_err(|e| format!("UPS menolak perintah tes: {e}"))?;
-        self.test = Some(TestRun { since: now, saw_battery: false, label });
+        self.src.start_test().map_err(|_| Refusal::Rejected)?;
+        self.test = Some(TestRun { since: now, saw_battery: false, auto });
         let mut policy = self.shared.policy.lock();
         policy.last_selftest_timestamp = chrono::Utc::now().timestamp() as u64;
         let _ = self.shared.store.save_policy(&policy);
@@ -270,26 +267,22 @@ impl Engine {
         if !finished && elapsed < TEST_LIMIT_SECS {
             return true;
         }
-        let (label, saw_battery) = (test.label, test.saw_battery);
+        let (auto, saw_battery) = (test.auto, test.saw_battery);
         self.test = None;
-        let secs = duration(elapsed.round() as u64);
-        let (severity, kind, text) = if on_battery {
-            ("WARNING", "TEST_UNKNOWN", format!("{label} terhenti karena listrik padam."))
+        let result = if on_battery {
+            TestResult::Interrupted
         } else if !saw_battery {
-            ("WARNING", "TEST_UNKNOWN", format!("{label} tidak dijalankan oleh UPS."))
+            TestResult::NotRun
         } else {
             match code {
-                TestCode::Passed => ("INFO", "TEST_PASSED", format!("{label} selesai dalam {secs}.")),
-                TestCode::Warning => ("WARNING", "TEST_WARNING", format!("{label} selesai dengan peringatan dari UPS.")),
-                TestCode::Failed => ("CRITICAL", "TEST_FAILED", format!("{label}: baterai tidak kuat menahan beban.")),
-                TestCode::Aborted => ("WARNING", "TEST_UNKNOWN", format!("{label} dibatalkan oleh UPS.")),
-                _ => ("WARNING", "TEST_UNKNOWN", format!("{label} selesai, tapi UPS tidak memberi hasil.")),
+                TestCode::Passed => TestResult::Passed,
+                TestCode::Warning => TestResult::Warning,
+                TestCode::Failed => TestResult::Failed,
+                TestCode::Aborted => TestResult::Aborted,
+                _ => TestResult::NoResult,
             }
         };
-        self.shared.log(severity, kind, text.clone());
-        if severity != "INFO" {
-            self.shared.toast("Tes baterai UPS", text);
-        }
+        self.shared.log(Msg::Test { auto, result, secs: elapsed.round() });
         false
     }
 
@@ -311,8 +304,8 @@ impl Engine {
             && r.load_pct.is_some_and(|l| l <= 75.0)
             && r.line_v.is_some_and(|v| v >= 200.0);
         if due && safe {
-            if let Err(e) = self.start_test(now, "Tes otomatis") {
-                self.shared.log("WARNING", "TEST_UNKNOWN", format!("Tes otomatis tidak bisa dimulai. {e}"));
+            if let Err(reason) = self.start_test(now, true) {
+                self.shared.log(Msg::TestNotStarted { reason });
             }
         }
     }
@@ -321,7 +314,7 @@ impl Engine {
         if ok {
             self.fails = 0;
             if std::mem::take(&mut self.lost) {
-                self.shared.log("INFO", "LINK_BACK", "UPS terbaca lagi lewat USB.");
+                self.shared.log(Msg::LinkBack);
             }
             return;
         }
@@ -329,58 +322,45 @@ impl Engine {
         if self.fails == LOST_AFTER {
             self.lost = true;
             self.last = None;
-            self.shared.log("WARNING", "LINK_LOST", "UPS tidak terbaca lewat USB. Proteksi menunggu UPS tersambung lagi.");
-            self.shared.toast("UPS tidak terbaca", "Proteksi tidak bekerja sampai kabel USB tersambung lagi.");
+            self.shared.log(Msg::LinkLost);
         }
     }
 
     fn track_warnings(&mut self, r: &Reading) {
         if r.need_replace && !self.warned.0 {
-            self.shared.log("CRITICAL", "REPLACE_BATTERY", "UPS meminta baterainya diganti.");
-            self.shared.toast("Baterai UPS perlu diganti", "UPS melaporkan baterainya sudah lemah.");
+            self.shared.log(Msg::ReplaceBattery);
         }
         if r.overload && !self.warned.1 {
-            self.shared.log("CRITICAL", "OVERLOAD", "Beban melebihi kemampuan UPS.");
-            self.shared.toast("Beban UPS berlebih", "Lepas sebagian perangkat dari UPS.");
+            self.shared.log(Msg::Overload);
         }
         self.warned = (r.need_replace, r.overload);
     }
 
     fn apply(&mut self, effect: Effect, policy: &Policy) {
-        let action = action_name(policy.action);
         match effect {
             Effect::OutageStarted => {
-                let left = self.last.as_ref().and_then(|r| r.runtime_min);
-                let body = left.map_or("PC memakai baterai UPS.".to_string(), |m| {
-                    format!("PC memakai baterai UPS, cukup sekitar {} menit.", m.round())
-                });
-                self.shared.log("WARNING", "BLACKOUT", body.clone());
-                self.shared.toast("Listrik PLN padam", body);
+                let minutes = self.last.as_ref().and_then(|r| r.runtime_min).map(f64::round);
+                self.shared.log(Msg::Blackout { minutes });
             }
             Effect::Restored { secs } => {
                 self.shared.cancel_action.store(true, Ordering::SeqCst);
-                let body = format!("Listrik kembali setelah padam {}.", duration(secs));
-                let cause = self.last.as_ref().and_then(|r| r.last_cause).and_then(cause_text);
-                let note = cause.map(|c| format!(" Penyebab menurut UPS: {c}.")).unwrap_or_default();
-                self.shared.log("INFO", "GRID_RESTORE", format!("{body}{note}"));
-                self.shared.toast("Listrik PLN menyala lagi", body);
+                let cause = self.last.as_ref().and_then(|r| r.last_cause);
+                self.shared.log(Msg::Restored { secs: Some(secs as f64), cause });
             }
             Effect::Stable => {
                 if let Some(script) = policy.post_restore_script.as_deref().filter(|_| self.shared.demo.is_none()) {
-                    if let Err(e) = actions::run_script(script) {
-                        self.shared.log("WARNING", "SCRIPT", e);
+                    if let Err(msg) = actions::run_script(script) {
+                        self.shared.log(msg);
                     }
                 }
             }
             Effect::CountdownStarted(trigger) => {
-                let reason = match trigger {
-                    Trigger::Battery => format!("Baterai tinggal {}% atau kurang.", policy.min_battery_pct),
-                    Trigger::Runtime => format!("Baterai cukup untuk {} menit atau kurang.", policy.min_runtime_mins),
-                    Trigger::Outage => format!("Listrik sudah padam {}.", duration(policy.outage_timeout_secs)),
+                let limit = match trigger {
+                    Trigger::Battery => u64::from(policy.min_battery_pct),
+                    Trigger::Runtime => u64::from(policy.min_runtime_mins),
+                    Trigger::Outage => policy.outage_timeout_secs,
                 };
-                let body = format!("{reason} PC akan {action} dalam {} detik.", policy.shutdown_grace_secs);
-                self.shared.log("CRITICAL", "COUNTDOWN", body.clone());
-                self.shared.toast(&format!("PC akan {action}"), format!("{body} Simpan pekerjaan sekarang."));
+                self.shared.log(Msg::Countdown { trigger, limit, action: policy.action, grace: policy.shutdown_grace_secs });
                 if policy.open_on_countdown {
                     self.shared.send(Out::OpenWindow);
                 }
@@ -393,18 +373,18 @@ impl Engine {
         let shared = self.shared.clone();
         shared.cancel_action.store(false, Ordering::SeqCst);
         shared.executing.store(true, Ordering::SeqCst);
-        let action = action_name(policy.action);
-        shared.log("CRITICAL", "PROTECTION", format!("Menjalankan {action}."));
+        let action = policy.action;
+        shared.log(Msg::Executing { action });
         shared.save_all();
         std::thread::spawn(move || {
-            let log = |m: String| shared.log("WARNING", "SCRIPT", m);
+            let log = |m: Msg| shared.log(m);
             let result = actions::protect(&policy, &shared.cancel_action, shared.demo.is_some(), &log);
             shared.executing.store(false, Ordering::SeqCst);
             match result {
                 Ok(Outcome::Done) => {}
-                Ok(Outcome::Cancelled) => shared.log("INFO", "ABORT", format!("Rencana {action} dibatalkan sebelum dijalankan.")),
-                Ok(Outcome::Simulated) => shared.log("INFO", "PROTECTION", format!("Simulasi: di sini PC akan {action}.")),
-                Err(e) => shared.log("CRITICAL", "PROTECTION", format!("Gagal {action}: {e}")),
+                Ok(Outcome::Cancelled) => shared.log(Msg::Cancelled { action, by_user: false }),
+                Ok(Outcome::Simulated) => shared.log(Msg::Simulated { action }),
+                Err(error) => shared.log(Msg::ActionFailed { action, error }),
             }
         });
     }
@@ -418,7 +398,7 @@ impl Engine {
             self.last = Some(r.clone());
             self.track_warnings(r);
             if let (Some(w), Some(prev)) = (r.load_w, self.last_tick) {
-                self.shared.energy.lock().add(w, r.line_v, policy.kwh_rate_idr, now - prev);
+                self.shared.energy.lock().add(w, r.line_v, policy.tariff(), now - prev);
             }
         }
         // Selisih waktu dihitung dari pembacaan terakhir yang berhasil.
@@ -564,7 +544,7 @@ mod tests {
     fn self_test_is_not_mistaken_for_an_outage() {
         let mut r = Rig::new("test");
         r.ticks(2);
-        assert_eq!(r.engine.start_test(r.now, "Tes manual"), Ok(()));
+        assert_eq!(r.engine.start_test(r.now, false), Ok(()));
         r.demo.lock().test_reads = 5;
         r.ticks(1);
         assert_eq!(r.mode(), Mode::Testing);
@@ -578,7 +558,7 @@ mod tests {
         let mut r = Rig::new("abort");
         r.demo.lock().test_code = 4;
         r.ticks(2);
-        r.engine.start_test(r.now, "Tes manual").unwrap();
+        r.engine.start_test(r.now, false).unwrap();
         r.demo.lock().test_reads = 3;
         r.ticks(6);
         assert_eq!(r.kinds(), ["TEST_UNKNOWN"]);
@@ -588,7 +568,7 @@ mod tests {
     fn real_outage_during_a_test_is_picked_up() {
         let mut r = Rig::new("testoutage");
         r.ticks(2);
-        r.engine.start_test(r.now, "Tes manual").unwrap();
+        r.engine.start_test(r.now, false).unwrap();
         r.demo.lock().ac = false;
         r.ticks(20);
         assert_eq!(r.mode(), Mode::Battery);
@@ -609,7 +589,9 @@ mod tests {
         r.demo.lock().ac = true;
         r.ticks(1);
         assert_eq!(r.kinds(), ["BLACKOUT", "ALARM", "GRID_RESTORE"]);
-        assert!(r.shared.events.lock().events[0].message.contains("Penyebab menurut UPS: listrik padam"));
+        let last = |lang| r.shared.events.lock().localized(lang)[0].message.clone();
+        assert!(last(Lang::En).contains("Cause reported by the UPS: outage"));
+        assert!(last(Lang::Id).contains("Penyebab menurut UPS: listrik padam"));
     }
 
     #[test]
@@ -617,6 +599,6 @@ mod tests {
         let mut r = Rig::new("refuse");
         r.demo.lock().ac = false;
         r.ticks(2);
-        assert!(r.engine.start_test(r.now, "Tes manual").is_err());
+        assert!(r.engine.start_test(r.now, false).is_err());
     }
 }

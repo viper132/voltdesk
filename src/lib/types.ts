@@ -1,3 +1,5 @@
+import type { Lang } from './lang'
+
 export type Mode = 'starting' | 'online' | 'battery' | 'testing' | 'lost'
 export type Trigger = 'battery' | 'runtime' | 'outage'
 export type Action = 'hibernate' | 'shutdown'
@@ -25,7 +27,7 @@ export interface DeviceInfo {
   battery_nominal_v: number | null
   transfer_low: number | null
   transfer_high: number | null
-  sensitivity: string | null
+  sensitivity: 'low' | 'medium' | 'high' | null
 }
 
 export interface Live {
@@ -48,13 +50,16 @@ export interface Sample {
 }
 
 export interface Policy {
+  language: Lang
   enabled: boolean
   action: Action
   min_battery_pct: number
   min_runtime_mins: number
   outage_timeout_secs: number
   shutdown_grace_secs: number
-  kwh_rate_idr: number
+  currency: string
+  kwh_rate: number
+  rates: Record<string, number>
   close_to_tray: boolean
   open_on_countdown: boolean
   pre_shutdown_script: string | null
@@ -89,7 +94,8 @@ export interface PowerEvent {
 export interface DailyEnergy {
   date: string
   kwh: number
-  cost_idr: number
+  /** Sudah dalam mata uang yang sedang dipilih. */
+  cost: number
   peak_watts: number
   runtime_secs: number
 }

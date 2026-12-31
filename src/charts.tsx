@@ -1,5 +1,6 @@
 import { useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { clock, int, longDay, parseDay, rupiah, shortDay, kwh } from './lib/format'
+import { clock, int, kwh, longDay, parseDay, plain, shortDay } from './lib/format'
+import { tr } from './lib/lang'
 import { niceScale, outageSpans, type lastDays } from './lib/stats'
 import type { Sample } from './lib/types'
 
@@ -81,7 +82,7 @@ export function Trace({ samples, field, from, to, height, color, unit, title, fl
         <h3 className="text-soft">{title}</h3>
         <p className="font-medium">
           {near && <span className="mr-2 font-normal text-soft">{clock(near.t, true)}</span>}
-          {value == null ? (shown && !shown.ac ? 'padam' : 'tidak ada data') : `${int(value)} ${unit}`}
+          {value == null ? (shown && !shown.ac ? tr('outage', 'padam') : tr('no data', 'tidak ada data')) : `${int(value)} ${unit}`}
         </p>
       </div>
       <div
@@ -94,7 +95,7 @@ export function Trace({ samples, field, from, to, height, color, unit, title, fl
         onPointerLeave={() => onHover(null)}
       >
         {width > 0 && (
-          <svg width={width} height={height} role="img" aria-label={`Grafik ${title}`} className="block">
+          <svg width={width} height={height} role="img" aria-label={tr(`${title} chart`, `Grafik ${title}`)} className="block">
             {spans.map((s) => (
               <rect key={s.from} x={x(s.from)} y={TOP} width={Math.max(x(s.to) - x(s.from), 2)} height={plotH} fill="var(--warn)" opacity={0.18} />
             ))}
@@ -133,7 +134,7 @@ export function Trace({ samples, field, from, to, height, color, unit, title, fl
   )
 }
 
-export function DayBars({ days }: { days: ReturnType<typeof lastDays> }) {
+export function DayBars({ days, money }: { days: ReturnType<typeof lastDays>; money: (v: number) => string }) {
   const [ref, width] = useWidth()
   const [hover, setHover] = useState<number | null>(null)
   const height = 220
@@ -153,23 +154,23 @@ export function DayBars({ days }: { days: ReturnType<typeof lastDays> }) {
         {r ? (
           <>
             <span>{kwh(r.kwh)} kWh</span>
-            <span>{rupiah(r.cost_idr)}</span>
-            <span className="text-soft">puncak {int(r.peak_watts)} W</span>
+            <span>{money(r.cost)}</span>
+            <span className="text-soft">{tr('peak', 'puncak')} {int(r.peak_watts)} W</span>
           </>
         ) : (
-          <span className="text-soft">tidak ada catatan</span>
+          <span className="text-soft">{tr('no record', 'tidak ada catatan')}</span>
         )}
       </p>
       <div ref={ref} style={{ height }} onPointerLeave={() => setHover(null)}>
         {width > 0 && (
-          <svg width={width} height={height} role="img" aria-label="Pemakaian listrik per hari" className="block">
+          <svg width={width} height={height} role="img" aria-label={tr('Energy use per day', 'Pemakaian listrik per hari')} className="block">
             {marks.map((m) => {
               const y = TOP + (1 - m / hi) * plotH
               return (
                 <g key={m}>
                   <line x1={LEFT} x2={width} y1={y} y2={y} stroke="var(--rule)" />
                   <text x={LEFT - 8} y={y + 4} textAnchor="end" fontSize={11} fill="var(--soft)">
-                    {m.toLocaleString('id-ID')}
+                    {plain(m)}
                   </text>
                 </g>
               )

@@ -1,3 +1,4 @@
+import type { Lang } from './lang'
 import type { EnergyReport, Live, Policy, PowerEvent, Snapshot } from './types'
 
 export interface Handlers {
@@ -27,6 +28,7 @@ export const api = {
   listen: async <K extends keyof Handlers>(event: K, fn: Handlers[K]) => (await backend).listen(event, fn),
   snapshot: () => call<Snapshot>('get_snapshot'),
   savePolicy: (policy: Policy) => call<Policy>('save_policy', { policy }),
+  setLanguage: (language: Lang) => call<Policy>('set_language', { language }),
   cancelCountdown: () => call<boolean>('cancel_countdown'),
   startTest: () => call<void>('start_selftest'),
   setAlarm: (enabled: boolean) => call<void>('set_alarm', { enabled }),

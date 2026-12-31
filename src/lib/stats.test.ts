@@ -1,9 +1,13 @@
-import { describe, expect, it } from 'vitest'
-import { age, duration, monthsSince } from './format'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { age, clock, currencies, duration, money, monthsSince } from './format'
+import { setLang } from './lang'
 import { appendSample, byMonth, dailyAverage, daysInMonth, lastDays, lastOutage, niceScale, outageSpans } from './stats'
 import type { DailyEnergy, Live, PowerEvent } from './types'
 
-const d = (date: string, kwh: number): DailyEnergy => ({ date, kwh, cost_idr: kwh * 1000, peak_watts: 1, runtime_secs: 1 })
+const d = (date: string, kwh: number): DailyEnergy => ({ date, kwh, cost: kwh * 1000, peak_watts: 1, runtime_secs: 1 })
+vi.stubGlobal('document', { documentElement: {} })
+afterEach(() => setLang('en'))
+
 const e = (event_type: string, timestamp: number) => ({ event_type, timestamp }) as PowerEvent
 
 describe('energi', () => {
@@ -60,6 +64,15 @@ describe('kejadian', () => {
 })
 
 describe('format', () => {
+  it('uang memakai desimal yang wajar', () => {
+    const show = (v: number, currency: string, kwh_rate: number) => money(v, { currency, kwh_rate }).replace(/\s/g, ' ')
+    expect(show(3034.4, 'IDR', 1444.7)).toBe('Rp 3,034')
+    expect(show(12.5, 'USD', 0.17)).toBe('$12.50')
+    expect(show(310.2, 'JPY', 31)).toBe('¥310')
+    setLang('id')
+    expect(show(3034.4, 'IDR', 1444.7)).toBe('Rp 3.034')
+    expect(currencies().find((c) => c.code === 'USD')?.name).toBe('Dolar Amerika Serikat')
+  })
   it('skala sumbu selalu memuat data', () => {
     for (const [a, b] of [[210, 219], [0, 528], [214, 214]] as const) {
       const s = niceScale(a, b)
@@ -70,9 +83,13 @@ describe('format', () => {
     }
   })
   it('durasi dan umur', () => {
+    expect([1, 59, 60, 605, 3900].map(duration)).toEqual(['1 second', '59 seconds', '1 minute', '10 minutes 5 seconds', '1 hour 5 minutes'])
+    expect([1, 12, 35].map(age)).toEqual(['1 month', '1 year', '2 years 11 months'])
+    setLang('id')
     expect([59, 60, 605, 3600, 3900].map(duration)).toEqual(['59 detik', '1 menit', '10 menit 5 detik', '1 jam', '1 jam 5 menit'])
     expect(monthsSince('2024-01-03', new Date(2026, 11, 31))).toBe(35)
     expect(monthsSince('2024-01-03', new Date(2027, 0, 3))).toBe(36)
+    expect(clock(new Date(2026, 0, 1, 9, 5).getTime())).toBe('09.05')
     expect([0, 12, 35].map(age)).toEqual(['0 bulan', '1 tahun', '2 tahun 11 bulan'])
   })
 })

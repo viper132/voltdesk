@@ -1,8 +1,12 @@
 //! Aturan proteksi sebagai mesin status murni: tidak menyentuh Windows, disk,
 //! atau jam. Semua akibat dikembalikan sebagai `Effect` supaya bisa diuji aman.
 
+use crate::energy::Tariff;
+use crate::lang::Lang;
+use crate::tr;
 use crate::ups::Reading;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// Setelah tindakan dijalankan tapi PC ternyata masih hidup, proteksi siap lagi.
 const REARM_SECS: f64 = 180.0;
@@ -19,6 +23,7 @@ pub enum Action {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Policy {
+    pub language: Lang,
     pub enabled: bool,
     pub action: Action,
     pub min_battery_pct: u8,
@@ -26,7 +31,12 @@ pub struct Policy {
     /// 0 berarti lama padam tidak dipakai sebagai pemicu.
     pub outage_timeout_secs: u64,
     pub shutdown_grace_secs: u64,
-    pub kwh_rate_idr: f64,
+    /// Kode ISO 4217.
+    pub currency: String,
+    #[serde(alias = "kwh_rate_idr")]
+    pub kwh_rate: f64,
+    /// Tarif terakhir per mata uang, supaya tidak perlu diketik ulang saat berganti.
+    pub rates: BTreeMap<String, f64>,
     pub close_to_tray: bool,
     pub open_on_countdown: bool,
     pub pre_shutdown_script: Option<String>,
@@ -43,13 +53,16 @@ pub struct Policy {
 impl Default for Policy {
     fn default() -> Self {
         Self {
+            language: Lang::En,
             enabled: true,
             action: Action::Hibernate,
             min_battery_pct: 15,
             min_runtime_mins: 5,
             outage_timeout_secs: 600,
             shutdown_grace_secs: 60,
-            kwh_rate_idr: 1444.7,
+            currency: "IDR".into(),
+            kwh_rate: 1444.7,
+            rates: BTreeMap::new(),
             close_to_tray: true,
             open_on_countdown: true,
             pre_shutdown_script: None,
@@ -65,25 +78,57 @@ impl Default for Policy {
 }
 
 impl Policy {
+    pub fn tariff(&self) -> Tariff<'_> {
+        Tariff { currency: &self.currency, rate: self.kwh_rate }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
-        let check = |ok: bool, msg: &str| if ok { Ok(()) } else { Err(msg.to_string()) };
-        check((5..=90).contains(&self.min_battery_pct), "Batas baterai harus 5 sampai 90%.")?;
-        check((1..=60).contains(&self.min_runtime_mins), "Batas sisa waktu harus 1 sampai 60 menit.")?;
+        let check = |ok: bool, en: &str, id: &str| if ok { Ok(()) } else { Err(tr!(self.language, "{en}", "{id}")) };
+        check((5..=90).contains(&self.min_battery_pct), "The battery limit must be 5 to 90%.", "Batas baterai harus 5 sampai 90%.")?;
+        check(
+            (1..=60).contains(&self.min_runtime_mins),
+            "The remaining time limit must be 1 to 60 minutes.",
+            "Batas sisa waktu harus 1 sampai 60 menit.",
+        )?;
         check(
             self.outage_timeout_secs == 0 || (30..=10_800).contains(&self.outage_timeout_secs),
+            "The outage limit must be 0, or 30 seconds to 180 minutes.",
             "Batas lama padam harus 0, atau 30 detik sampai 180 menit.",
         )?;
-        check((5..=300).contains(&self.shutdown_grace_secs), "Hitung mundur harus 5 sampai 300 detik.")?;
         check(
-            self.kwh_rate_idr.is_finite() && (0.0..=100_000.0).contains(&self.kwh_rate_idr),
-            "Tarif listrik harus 0 sampai 100.000 rupiah.",
+            (5..=300).contains(&self.shutdown_grace_secs),
+            "The countdown must be 5 to 300 seconds.",
+            "Hitung mundur harus 5 sampai 300 detik.",
         )?;
-        check((5..=120).contains(&self.pre_shutdown_timeout_secs), "Batas waktu skrip harus 5 sampai 120 detik.")?;
-        check((5..=60).contains(&self.post_restore_delay_secs), "Jeda setelah listrik kembali harus 5 sampai 60 detik.")?;
-        check(self.selftest_interval_days <= 365, "Jarak tes otomatis maksimal 365 hari.")?;
+        check(
+            self.currency.len() == 3 && self.currency.bytes().all(|b| b.is_ascii_uppercase()),
+            "The currency is not valid.",
+            "Mata uang tidak valid.",
+        )?;
+        check(
+            self.kwh_rate.is_finite() && (0.0..=100_000.0).contains(&self.kwh_rate),
+            "The electricity rate must be 0 to 100,000.",
+            "Tarif listrik harus 0 sampai 100.000.",
+        )?;
+        check(
+            (5..=120).contains(&self.pre_shutdown_timeout_secs),
+            "The script time limit must be 5 to 120 seconds.",
+            "Batas waktu skrip harus 5 sampai 120 detik.",
+        )?;
+        check(
+            (5..=60).contains(&self.post_restore_delay_secs),
+            "The delay after power returns must be 5 to 60 seconds.",
+            "Jeda setelah listrik kembali harus 5 sampai 60 detik.",
+        )?;
+        check(
+            self.selftest_interval_days <= 365,
+            "Automatic tests can be at most 365 days apart.",
+            "Jarak tes otomatis maksimal 365 hari.",
+        )?;
         if let Some(d) = &self.battery_install_date {
             check(
                 chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").is_ok(),
+                "The battery installation date is not valid.",
                 "Tanggal pasang baterai tidak valid.",
             )?;
         }
@@ -91,7 +136,7 @@ impl Policy {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Trigger {
     Battery,
@@ -346,5 +391,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!((p.action, p.min_battery_pct, p.min_runtime_mins), (Action::Shutdown, 20, 5));
+        let p: Policy = serde_json::from_str(r#"{"kwh_rate_idr":1699.5}"#).unwrap();
+        assert_eq!((p.language, p.currency.as_str(), p.kwh_rate), (Lang::En, "IDR", 1699.5));
+    }
+
+    #[test]
+    fn currency_must_be_a_known_format() {
+        for (code, ok) in [("USD", true), ("usd", false), ("RUPIAH", false), ("", false)] {
+            assert_eq!(Policy { currency: code.into(), ..Policy::default() }.validate().is_ok(), ok, "{code}");
+        }
     }
 }

@@ -35,7 +35,7 @@ impl Store {
         let json = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
         std::fs::write(&tmp, json)
             .and_then(|()| std::fs::rename(&tmp, &path))
-            .map_err(|e| format!("Gagal menyimpan {}: {e}", path.display()))
+            .map_err(|e| format!("{}: {e}", path.display()))
     }
 
     pub fn load(&self) -> (Policy, Energy, EventLog) {
@@ -43,7 +43,7 @@ impl Store {
         (
             if policy.validate().is_ok() { policy } else { Policy::default() },
             Self::read(&self.dir.join(ENERGY)).unwrap_or_default(),
-            Self::read(&self.dir.join(EVENTS)).unwrap_or_default(),
+            Self::read::<EventLog>(&self.dir.join(EVENTS)).unwrap_or_default().upgrade(),
         )
     }
 
@@ -108,6 +108,8 @@ mod tests {
         assert_eq!((p.min_battery_pct, p.last_selftest_timestamp), (22, 100));
         assert_eq!((e.lifetime_kwh, e.daily_records.len()), (46.5, 1));
         assert_eq!(ev.events.len(), 1);
+        assert_eq!(ev.localized(crate::lang::Lang::En)[0].message, "The manual test finished in 15.1 seconds.");
+        assert_eq!(e.daily_records[0].cost, 959.1);
         assert!(!store.import_legacy(&root), "impor kedua tidak boleh menimpa data");
         assert_eq!(std::fs::read_to_string(old.join("shutdown_policy.json")).unwrap(), policy);
         std::fs::remove_dir_all(root).unwrap();

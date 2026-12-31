@@ -3,6 +3,7 @@
 //! Nomor report di bawah dicocokkan dengan HID report descriptor Back-UPS
 //! BGM2200-MSX. Nilai yang gagal dibaca menjadi `None`, tidak pernah ditebak.
 
+use crate::lang::Lang;
 use hidapi::{HidApi, HidDevice};
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -57,7 +58,8 @@ pub struct DeviceInfo {
     pub battery_nominal_v: Option<f64>,
     pub transfer_low: Option<f64>,
     pub transfer_high: Option<f64>,
-    pub sensitivity: Option<String>,
+    /// low, medium, atau high
+    pub sensitivity: Option<&'static str>,
 }
 
 /// Hasil tes menurut USB HID Power Device Class, usage "Test" (0x84:0x58).
@@ -101,17 +103,18 @@ fn alarm_from_raw(code: u8) -> Option<bool> {
     }
 }
 
-pub fn cause_text(code: u8) -> Option<&'static str> {
-    Some(match code {
-        1 => "tegangan terlalu rendah",
-        2 => "tegangan terlalu tinggi",
-        3 => "gelombang listrik terganggu",
-        4 | 8 | 9 => "listrik padam atau gangguan sesaat",
-        5 | 11..=13 => "tes baterai",
-        6 | 10 => "perintah mematikan UPS",
-        7 => "frekuensi listrik di luar batas",
+pub fn cause_text(code: u8, lang: Lang) -> Option<&'static str> {
+    let (en, id) = match code {
+        1 => ("low voltage", "tegangan terlalu rendah"),
+        2 => ("high voltage", "tegangan terlalu tinggi"),
+        3 => ("distorted power", "gelombang listrik terganggu"),
+        4 | 8 | 9 => ("outage or brief disturbance", "listrik padam atau gangguan sesaat"),
+        5 | 11..=13 => ("battery test", "tes baterai"),
+        6 | 10 => ("UPS shutdown command", "perintah mematikan UPS"),
+        7 => ("frequency out of range", "frekuensi listrik di luar batas"),
         _ => return None,
-    })
+    };
+    Some(if lang == Lang::En { en } else { id })
 }
 
 fn u16_le(b: &[u8; 64]) -> u16 {
@@ -157,12 +160,12 @@ impl HidUps {
             Some(api) => api.refresh_devices().map_err(|e| e.to_string())?,
             None => self.api = Some(HidApi::new().map_err(|e| e.to_string())?),
         }
-        let api = self.api.as_ref().ok_or("HID tidak tersedia")?;
+        let api = self.api.as_ref().ok_or("HID is not available")?;
         let device = api
             .device_list()
             .filter(|d| d.vendor_id() == APC_VENDOR_ID)
             .find_map(|d| d.open_device(api).ok())
-            .ok_or("UPS APC tidak ditemukan di USB")?;
+            .ok_or("no APC UPS on USB")?;
         self.info = Some(Self::describe(&device));
         self.device = Some(device);
         Ok(())
@@ -174,7 +177,7 @@ impl HidUps {
         let (name, fw) = product.split_once(" FW:").unwrap_or((&product, ""));
         let num = |id: u8| Self::feature(device, id).map(|b| u16_le(&b) as f64).filter(|v| *v > 0.0);
         DeviceInfo {
-            model: if name.is_empty() { "UPS APC".into() } else { name.trim().into() },
+            model: if name.is_empty() { "APC UPS".into() } else { name.trim().into() },
             serial: clean(device.get_serial_number_string().ok().flatten()).unwrap_or_default(),
             firmware: fw.trim().into(),
             made_on: Self::feature(device, R_MADE_ON).and_then(|b| decode_date(u16_le(&b))),
@@ -184,25 +187,24 @@ impl HidUps {
             transfer_high: num(R_TRANSFER_HIGH),
             sensitivity: Self::feature(device, R_SENSITIVITY).and_then(|b| {
                 Some(match b[1] {
-                    0 => "Rendah",
-                    1 => "Sedang",
-                    2 => "Tinggi",
+                    0 => "low",
+                    1 => "medium",
+                    2 => "high",
                     _ => return None,
-                }
-                .to_string())
+                })
             }),
         }
     }
 
     fn read_once(&mut self) -> Result<Reading, String> {
         self.open()?;
-        let device = self.device.as_ref().ok_or("UPS belum terbuka")?;
+        let device = self.device.as_ref().ok_or("UPS is not open")?;
         let status = Self::feature(device, R_STATUS_BITS);
         // Tanpa status listrik yang pasti, lebih baik dianggap tidak terbaca.
         let ac_present = Self::feature(device, R_AC_PRESENT)
             .map(|b| b[1] == 1)
             .or(status.map(|b| b[1] & 0x04 != 0))
-            .ok_or("Status listrik tidak terbaca")?;
+            .ok_or("power status is not readable")?;
 
         let load_pct = Self::feature(device, R_LOAD_PCT).map(|b| f64::from(b[1]).min(100.0));
         let max_w = self.info.as_ref().and_then(|i| i.max_w);
@@ -247,7 +249,7 @@ impl UpsSource for HidUps {
 
     fn start_test(&mut self) -> Result<(), String> {
         self.open()?;
-        let device = self.device.as_ref().ok_or("UPS belum terbuka")?;
+        let device = self.device.as_ref().ok_or("UPS is not open")?;
         let mut buf = [0u8; REPORT_LEN];
         buf[0] = R_TEST;
         let _ = device.send_feature_report(&buf);
@@ -265,7 +267,7 @@ impl UpsSource for HidUps {
 
     fn set_alarm(&mut self, on: bool) -> Result<(), String> {
         self.open()?;
-        let device = self.device.as_ref().ok_or("UPS belum terbuka")?;
+        let device = self.device.as_ref().ok_or("UPS is not open")?;
         let mut buf = [0u8; REPORT_LEN];
         buf[0] = R_ALARM;
         buf[1] = if on { 2 } else { 1 };
@@ -277,7 +279,7 @@ impl UpsSource for HidUps {
                 return Ok(());
             }
         }
-        Err("setelan alarm di UPS tidak berubah".into())
+        Err("alarm setting did not change".into())
     }
 }
 
@@ -309,7 +311,7 @@ impl UpsSource for DemoUps {
     fn read(&mut self) -> Result<Reading, String> {
         let mut s = self.0.lock();
         if !s.linked {
-            return Err("UPS tiruan dicabut".into());
+            return Err("demo UPS is unplugged".into());
         }
         let testing = s.test_reads > 0;
         if testing {
@@ -344,7 +346,7 @@ impl UpsSource for DemoUps {
 
     fn info(&self) -> Option<DeviceInfo> {
         Some(DeviceInfo {
-            model: "UPS Simulasi 2200".into(),
+            model: "Demo UPS 2200".into(),
             serial: "DEMO".into(),
             firmware: "demo".into(),
             made_on: Some("2024-01-03".into()),
@@ -352,7 +354,7 @@ impl UpsSource for DemoUps {
             battery_nominal_v: Some(24.0),
             transfer_low: Some(176.0),
             transfer_high: Some(298.0),
-            sensitivity: Some("Sedang".into()),
+            sensitivity: Some("medium"),
         })
     }
 

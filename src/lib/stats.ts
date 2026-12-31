@@ -21,7 +21,7 @@ export function byMonth(days: DailyEnergy[]) {
     const key = d.date.slice(0, 7)
     const m = months.get(key) ?? { key, kwh: 0, cost: 0, days: 0, peak: 0 }
     m.kwh += d.kwh
-    m.cost += d.cost_idr
+    m.cost += d.cost
     m.days += 1
     m.peak = Math.max(m.peak, d.peak_watts)
     months.set(key, m)

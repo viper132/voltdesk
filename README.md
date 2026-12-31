@@ -1,59 +1,63 @@
 # VoltDesk
 
-Pemantau UPS APC dan pelindung PC saat listrik padam. Pengganti APC Universal Power Console, yang kodenya masih ada di tag [`v1.0.0`](../../tree/v1.0.0).
+An APC UPS monitor that protects your PC during power outages. It replaces APC Universal Power Console, whose code is still available at tag [`v1.0.0`](../../tree/v1.0.0).
 
-![VoltDesk saat listrik padam, mode simulasi](docs/listrik-padam.png)
+![VoltDesk during a power outage, demo mode](docs/outage.png)
 
-- **Mesin:** Rust dan Tauri 2. Membaca UPS langsung lewat USB, berjalan di tray walau jendela ditutup.
-- **Tampilan:** React 19, TypeScript, Tailwind 4. Semua font ada di dalam aplikasi, jadi tetap tampil benar tanpa internet.
+- **Engine:** Rust and Tauri 2. Reads the UPS directly over USB and keeps running in the tray after the window is closed.
+- **Interface:** React 19, TypeScript, Tailwind 4. English by default, with Bahasa Indonesia in Settings. Works offline.
 
-## Memasang
+Tested with an APC Back-UPS BGM2200-MSX on Windows 11.
 
-Unduh installer dari halaman [Releases](../../releases/latest).
+## Install
 
-## Menjalankan dari kode
+Download the installer from [Releases](../../releases/latest).
+
+## Run from source
 
 ```bash
 npm install
-npm run tauri dev          # aplikasi penuh, membaca UPS asli
-npm run dev                # tampilan saja di browser, data tiruan
-npm run tauri build        # membuat installer
+npm run tauri dev          # full app, reads the real UPS
+npm run dev                # interface only, in a browser with sample data
+npm run tauri build        # builds the installer
 ```
 
-Mode simulasi untuk mencoba skenario padam. Data terpisah, PC tidak pernah dimatikan:
+Demo mode lets you try an outage. It uses separate data and never turns the PC off:
 
 ```bash
 voltdesk.exe --demo
 ```
 
-## Pengujian
+## Test
 
 ```bash
 npm test
 cd src-tauri && cargo test
-cargo test live_ups -- --ignored --nocapture   # hanya membaca UPS yang terpasang
-cargo test live_alarm -- --ignored --nocapture # mematikan bunyi alarm sebentar, lalu mengembalikannya
+cargo test live_ups -- --ignored --nocapture   # only reads the connected UPS
+cargo test live_alarm -- --ignored --nocapture # turns the alarm sound off briefly, then restores it
 ```
 
-## Membuat rilis
+## Release
 
-Naikkan versi di `package.json`, `src-tauri/Cargo.toml`, dan `src-tauri/tauri.conf.json`, tulis `docs/releases/vX.Y.Z.md`, lalu push tag `vX.Y.Z`. GitHub Actions menjalankan tes, membuat installer, dan menerbitkannya.
+Raise the version in `package.json`, `src-tauri/Cargo.toml`, and `src-tauri/tauri.conf.json`, write `docs/releases/vX.Y.Z.md`, and push `main`. Then push the tag `vX.Y.Z` on its own. GitHub Actions runs the tests, builds the installer, and publishes it.
 
-## Susunan kode mesin (`src-tauri/src`)
+## Engine layout (`src-tauri/src`)
 
-| File | Tugas |
+| File | Purpose |
 | --- | --- |
-| `ups.rs` | Baca UPS lewat USB HID, dan UPS tiruan |
-| `guard.rs` | Aturan proteksi, tanpa efek samping supaya aman diuji |
-| `engine.rs` | Satu thread latar belakang: baca, catat, tes baterai, proteksi |
-| `actions.rs` | Satu-satunya tempat yang menjalankan hibernate, shutdown, dan skrip |
-| `store.rs` | Simpan data dan impor sekali dari aplikasi lama |
-| `lib.rs` | Jendela, tray, notifikasi, perintah untuk tampilan |
+| `ups.rs` | Reads the UPS over USB HID, and the demo UPS |
+| `guard.rs` | Protection rules, free of side effects so they are safe to test |
+| `engine.rs` | One background thread: reading, recording, battery tests, protection |
+| `actions.rs` | The only place that runs hibernate, shutdown, and scripts |
+| `msg.rs`, `lang.rs` | History and notification text in both languages |
+| `store.rs` | Saves data and imports it once from the previous app |
+| `lib.rs` | Window, tray, notifications, commands for the interface |
 
-Aturan yang perlu dijaga:
+Rules to keep:
 
-- Semua `#[tauri::command]` memakai `(async)`. Perintah biasa berjalan di thread jendela dan membuat jendela macet.
-- UPS yang tidak terbaca bukan berarti listrik padam.
-- Nilai yang gagal dibaca menjadi kosong, tidak diganti angka tebakan.
+- Every `#[tauri::command]` uses `(async)`. A plain command runs on the window thread and freezes the window.
+- A UPS that cannot be read does not mean the power is out.
+- A value that cannot be read stays empty. It is never replaced with a guess.
+- Text is always written as an English and Indonesian pair, with `tr(...)` in TypeScript and `tr!(...)` in Rust.
 
-Data ada di `%LOCALAPPDATA%\com.viper132.voltdesk\data`.
+Data is stored in `%LOCALAPPDATA%\com.viper132.voltdesk\data`.
